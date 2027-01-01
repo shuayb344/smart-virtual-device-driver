@@ -11,6 +11,14 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
+/* Shared device usage statistics structure */
+struct mini_device_stats {
+	__u64 total_reads;
+	__u64 total_writes;
+	__u64 bytes_read;
+	__u64 bytes_written;
+};
+
 /* Unique IOCTL magic number for the mini virtual device */
 #define MINI_IOCTL_MAGIC 'M'
 
@@ -22,5 +30,8 @@
 
 /* Retrieve total buffer capacity (in bytes) of the device */
 #define MINI_IOCTL_GET_CAPACITY _IOR(MINI_IOCTL_MAGIC, 2, __u32)
+
+/* Retrieve device usage statistics */
+#define MINI_IOCTL_GET_STATS    _IOR(MINI_IOCTL_MAGIC, 3, struct mini_device_stats)
 
 #endif /* MINI_IOCTL_H */

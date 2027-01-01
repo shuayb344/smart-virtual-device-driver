@@ -2,15 +2,15 @@
 /*
  * mini_driver.c - Smart Virtual Device Driver (SVD)
  *
- * Phase 4: Buffer Management.
- * Uses dynamically allocated kernel memory (kzalloc/kfree), supports llseek
- * with bounds and overflow checking, and safely handles gap writes.
+ * Phase 6: Device Statistics.
+ * Tracks read/write counts and byte totals and exposes them via IOCTL.
  *
  * CONCURRENCY NOTE:
- * The global device_buffer and buffer_data_len are NOT protected by a mutex
- * or any synchronization primitive yet. Concurrent read/write/llseek access
- * from multiple processes or threads is NOT thread-safe and may cause data
- * races. Proper mutex synchronization will be added in Phase 7.
+ * The global device_buffer, buffer_data_len, and device_stats are NOT
+ * protected by a mutex or any synchronization primitive yet. Concurrent
+ * read/write/llseek/ioctl access from multiple processes or threads is NOT
+ * thread-safe and may cause data races. Proper mutex synchronization will be
+ * added in Phase 7.
  */
 
 #include <linux/cdev.h>     /* cdev structure and cdev_init/cdev_add/cdev_del */
@@ -39,11 +39,12 @@ static struct class *mini_class;     /* Device class visible under /sys/class/ *
 static struct device *mini_device;   /* Device object that triggers /dev/mini creation */
 
 /*
- * Dynamically allocated internal device buffer.
- * Unsynchronized in Phase 4 (not thread-safe; mutex planned for Phase 7).
+ * Dynamically allocated internal device buffer and usage statistics.
+ * Unsynchronized in Phase 6 (not thread-safe; mutex planned for Phase 7).
  */
 static char *device_buffer;
 static size_t buffer_data_len;       /* Number of valid bytes currently stored */
+static struct mini_device_stats device_stats; /* Zero-initialized usage counters */
 
 /*
  * Called when a user-space process opens /dev/mini.
@@ -137,6 +138,8 @@ static ssize_t mini_read(struct file *file, char __user *user_buf,
 			copied, bytes_to_read);
 
 	*offset += copied;
+	device_stats.total_reads++;
+	device_stats.bytes_read += copied;
 
 	pr_info("mini_driver: read %zu bytes (offset=%lld)\n",
 		copied, *offset);
@@ -209,6 +212,9 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 		buffer_data_len = (size_t)*offset;
 	}
 
+	device_stats.total_writes++;
+	device_stats.bytes_written += copied;
+
 	pr_info("mini_driver: wrote %zu bytes (offset=%lld, data_len=%zu)\n",
 		copied, *offset, buffer_data_len);
 
@@ -247,6 +253,19 @@ static long mini_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		}
 		pr_info("mini_driver: ioctl GET_CAPACITY=%u\n", val);
+		return 0;
+
+	case MINI_IOCTL_GET_STATS:
+		if (copy_to_user((struct mini_device_stats __user *)arg,
+				 &device_stats, sizeof(device_stats))) {
+			pr_err("mini_driver: ioctl GET_STATS copy_to_user failed\n");
+			return -EFAULT;
+		}
+		pr_info("mini_driver: ioctl GET_STATS (reads=%llu, writes=%llu, bytes_read=%llu, bytes_written=%llu)\n",
+			(unsigned long long)device_stats.total_reads,
+			(unsigned long long)device_stats.total_writes,
+			(unsigned long long)device_stats.bytes_read,
+			(unsigned long long)device_stats.bytes_written);
 		return 0;
 
 	default:
@@ -356,5 +375,5 @@ module_exit(mini_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SVD Project Team");
-MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 5 IOCTL");
-MODULE_VERSION("0.5");
+MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 6 Statistics");
+MODULE_VERSION("0.6");
