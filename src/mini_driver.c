@@ -2,9 +2,15 @@
 /*
  * mini_driver.c - Smart Virtual Device Driver (SVD)
  *
- * Phase 2: Character device registration.
- * Allocates a major/minor device number, registers a cdev with the kernel,
- * creates a device class, and creates the /dev/mini device node.
+ * Phase 3: Basic character device read and write operations.
+ * Implements open, release, read, and write using a fixed-size internal
+ * kernel buffer and safe user/kernel data transfer helpers.
+ *
+ * CONCURRENCY NOTE:
+ * The global device_buffer and buffer_data_len are NOT protected by a mutex
+ * or any synchronization primitive in Phase 3. Concurrent read/write access
+ * from multiple processes or threads is NOT thread-safe and may cause data
+ * races. Proper mutex synchronization will be added in Phase 7.
  */
 
 #include <linux/cdev.h>    /* cdev structure and cdev_init/cdev_add/cdev_del */
@@ -12,12 +18,15 @@
 #include <linux/err.h>     /* IS_ERR() and PTR_ERR() macros */
 #include <linux/fs.h>      /* alloc_chrdev_region, unregister_chrdev_region, file_operations */
 #include <linux/init.h>    /* __init and __exit macros */
-#include <linux/kernel.h>  /* pr_info, pr_err */
+#include <linux/kernel.h>  /* pr_info, pr_warn, pr_err, min() */
 #include <linux/module.h>  /* Core LKM macros (THIS_MODULE, MODULE_*, module_init/exit) */
-#include <linux/types.h>   /* dev_t, MAJOR(), MINOR() */
+#include <linux/string.h>  /* memset() */
+#include <linux/types.h>   /* dev_t, MAJOR(), MINOR(), loff_t, ssize_t */
+#include <linux/uaccess.h> /* copy_to_user() and copy_from_user() */
 
 #define DEVICE_NAME "mini"
 #define CLASS_NAME  "mini_class"
+#define BUFFER_SIZE 1024
 
 /* Driver state */
 static dev_t dev_num;                /* Holds allocated major and minor numbers */
@@ -26,12 +35,149 @@ static struct class *mini_class;     /* Device class visible under /sys/class/ *
 static struct device *mini_device;   /* Device object that triggers /dev/mini creation */
 
 /*
- * File operations structure.
- * No read/write/ioctl operations are implemented yet in Phase 2;
- * only .owner is set so the kernel tracks module usage safely.
+ * Simple fixed-size internal device buffer.
+ * Unsynchronized in Phase 3 (not thread-safe; mutex planned for Phase 7).
+ */
+static char device_buffer[BUFFER_SIZE];
+static size_t buffer_data_len;       /* Number of valid bytes currently stored */
+
+/*
+ * Called when a user-space process opens /dev/mini.
+ */
+static int mini_open(struct inode *inode, struct file *file)
+{
+	pr_info("mini_driver: device opened\n");
+	return 0;
+}
+
+/*
+ * Called when a user-space process closes /dev/mini.
+ */
+static int mini_release(struct inode *inode, struct file *file)
+{
+	pr_info("mini_driver: device closed\n");
+	return 0;
+}
+
+/*
+ * Called when a user-space process reads from /dev/mini.
+ * Copies up to 'count' bytes from device_buffer starting at '*offset'
+ * into 'user_buf', handles partial copies, and advances '*offset'.
+ */
+static ssize_t mini_read(struct file *file, char __user *user_buf,
+			 size_t count, loff_t *offset)
+{
+	size_t available;
+	size_t bytes_to_read;
+	unsigned long not_copied;
+	size_t copied;
+
+	if (*offset < 0)
+		return -EINVAL;
+
+	/* Return 0 (EOF) once the offset reaches or passes stored data */
+	if (*offset >= buffer_data_len)
+		return 0;
+
+	available = buffer_data_len - (size_t)*offset;
+	bytes_to_read = min(count, available);
+
+	if (bytes_to_read == 0)
+		return 0;
+
+	/* copy_to_user() returns the number of bytes that could NOT be copied */
+	not_copied = copy_to_user(user_buf, device_buffer + *offset, bytes_to_read);
+	copied = bytes_to_read - not_copied;
+
+	if (copied == 0) {
+		pr_err("mini_driver: failed to copy data to user space\n");
+		return -EFAULT;
+	}
+
+	if (not_copied > 0)
+		pr_warn("mini_driver: partial read (%zu of %zu bytes copied)\n",
+			copied, bytes_to_read);
+
+	*offset += copied;
+
+	pr_info("mini_driver: read %zu bytes (offset=%lld)\n",
+		copied, *offset);
+
+	return (ssize_t)copied;
+}
+
+/*
+ * Called when a user-space process writes to /dev/mini.
+ * Copies up to 'count' bytes from 'user_buf' into device_buffer
+ * starting at '*offset', handles partial copies, and updates '*offset'
+ * and buffer_data_len consistently. Writing from offset 0 replaces
+ * previous buffer contents so stale data is not retained.
+ */
+static ssize_t mini_write(struct file *file, const char __user *user_buf,
+			  size_t count, loff_t *offset)
+{
+	size_t available;
+	size_t bytes_to_write;
+	unsigned long not_copied;
+	size_t copied;
+	loff_t start_offset = *offset;
+
+	if (start_offset < 0)
+		return -EINVAL;
+
+	/* No space left if offset is already at or beyond buffer capacity */
+	if (start_offset >= BUFFER_SIZE)
+		return -ENOSPC;
+
+	available = BUFFER_SIZE - (size_t)start_offset;
+	bytes_to_write = min(count, available);
+
+	if (bytes_to_write == 0)
+		return 0;
+
+	/* copy_from_user() returns the number of bytes that could NOT be copied */
+	not_copied = copy_from_user(device_buffer + start_offset, user_buf,
+				    bytes_to_write);
+	copied = bytes_to_write - not_copied;
+
+	if (copied == 0) {
+		pr_err("mini_driver: failed to copy data from user space\n");
+		return -EFAULT;
+	}
+
+	if (not_copied > 0)
+		pr_warn("mini_driver: partial write (%zu of %zu bytes copied)\n",
+			copied, bytes_to_write);
+
+	*offset = start_offset + copied;
+
+	/*
+	 * When writing from offset 0, treat it as a fresh overwrite:
+	 * zero-clear any remaining bytes and set buffer_data_len to 'copied'
+	 * so stale data from earlier writes is not exposed.
+	 */
+	if (start_offset == 0) {
+		memset(device_buffer + copied, 0, BUFFER_SIZE - copied);
+		buffer_data_len = copied;
+	} else if (*offset > buffer_data_len) {
+		buffer_data_len = (size_t)*offset;
+	}
+
+	pr_info("mini_driver: wrote %zu bytes (offset=%lld, data_len=%zu)\n",
+		copied, *offset, buffer_data_len);
+
+	return (ssize_t)copied;
+}
+
+/*
+ * File operations structure connecting VFS system calls to driver functions.
  */
 static const struct file_operations mini_fops = {
-	.owner = THIS_MODULE,
+	.owner   = THIS_MODULE,
+	.open    = mini_open,
+	.release = mini_release,
+	.read    = mini_read,
+	.write   = mini_write,
 };
 
 /*
@@ -112,5 +258,5 @@ module_exit(mini_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SVD Project Team");
-MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 2 Char Device");
-MODULE_VERSION("0.2");
+MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 3 Read/Write");
+MODULE_VERSION("0.3");
