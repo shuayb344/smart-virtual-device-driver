@@ -2,15 +2,14 @@
 /*
  * mini_driver.c - Smart Virtual Device Driver (SVD)
  *
- * Phase 6: Device Statistics.
- * Tracks read/write counts and byte totals and exposes them via IOCTL.
+ * Phase 7: Mutex Synchronization.
+ * Protects shared device state (device_buffer, buffer_data_len, and
+ * device_stats) using device_mutex for thread-safe concurrent access.
  *
  * CONCURRENCY NOTE:
- * The global device_buffer, buffer_data_len, and device_stats are NOT
- * protected by a mutex or any synchronization primitive yet. Concurrent
- * read/write/llseek/ioctl access from multiple processes or threads is NOT
- * thread-safe and may cause data races. Proper mutex synchronization will be
- * added in Phase 7.
+ * All accesses to device_buffer, buffer_data_len, and device_stats are
+ * serialized by device_mutex. Only one thread/process at a time can read,
+ * write, seek (SEEK_END), clear, or snapshot statistics.
  */
 
 #include <linux/cdev.h>     /* cdev structure and cdev_init/cdev_add/cdev_del */
@@ -20,6 +19,7 @@
 #include <linux/init.h>     /* __init and __exit macros */
 #include <linux/kernel.h>   /* pr_info, pr_warn, pr_err, min() */
 #include <linux/module.h>   /* Core LKM macros (THIS_MODULE, MODULE_*, module_init/exit) */
+#include <linux/mutex.h>    /* DEFINE_MUTEX(), mutex_lock(), mutex_unlock() */
 #include <linux/overflow.h> /* check_add_overflow() */
 #include <linux/slab.h>     /* kzalloc() and kfree() */
 #include <linux/string.h>   /* memset() */
@@ -40,11 +40,12 @@ static struct device *mini_device;   /* Device object that triggers /dev/mini cr
 
 /*
  * Dynamically allocated internal device buffer and usage statistics.
- * Unsynchronized in Phase 6 (not thread-safe; mutex planned for Phase 7).
+ * Protected by device_mutex for thread-safe concurrent access.
  */
 static char *device_buffer;
 static size_t buffer_data_len;       /* Number of valid bytes currently stored */
 static struct mini_device_stats device_stats; /* Zero-initialized usage counters */
+static DEFINE_MUTEX(device_mutex);   /* Protects buffer, length, and stats */
 
 /*
  * Called when a user-space process opens /dev/mini.
@@ -73,28 +74,39 @@ static loff_t mini_llseek(struct file *file, loff_t offset, int whence)
 {
 	loff_t new_pos;
 
+	mutex_lock(&device_mutex);
+
 	switch (whence) {
 	case SEEK_SET:
 		new_pos = offset;
 		break;
 	case SEEK_CUR:
-		if (check_add_overflow(file->f_pos, offset, &new_pos))
-			return -EINVAL;
+		if (check_add_overflow(file->f_pos, offset, &new_pos)) {
+			new_pos = -EINVAL;
+			goto out_unlock;
+		}
 		break;
 	case SEEK_END:
-		if (check_add_overflow((loff_t)buffer_data_len, offset, &new_pos))
-			return -EINVAL;
+		if (check_add_overflow((loff_t)buffer_data_len, offset, &new_pos)) {
+			new_pos = -EINVAL;
+			goto out_unlock;
+		}
 		break;
 	default:
-		return -EINVAL;
+		new_pos = -EINVAL;
+		goto out_unlock;
 	}
 
-	if (new_pos < 0 || new_pos > BUFFER_SIZE)
-		return -EINVAL;
+	if (new_pos < 0 || new_pos > BUFFER_SIZE) {
+		new_pos = -EINVAL;
+		goto out_unlock;
+	}
 
 	file->f_pos = new_pos;
 	pr_info("mini_driver: seeked to offset=%lld\n", new_pos);
 
+out_unlock:
+	mutex_unlock(&device_mutex);
 	return new_pos;
 }
 
@@ -110,19 +122,28 @@ static ssize_t mini_read(struct file *file, char __user *user_buf,
 	size_t bytes_to_read;
 	unsigned long not_copied;
 	size_t copied;
+	ssize_t ret;
 
-	if (*offset < 0)
-		return -EINVAL;
+	mutex_lock(&device_mutex);
+
+	if (*offset < 0) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
 
 	/* Return 0 (EOF) once the offset reaches or passes stored data */
-	if (*offset >= buffer_data_len)
-		return 0;
+	if (*offset >= buffer_data_len) {
+		ret = 0;
+		goto out_unlock;
+	}
 
 	available = buffer_data_len - (size_t)*offset;
 	bytes_to_read = min(count, available);
 
-	if (bytes_to_read == 0)
-		return 0;
+	if (bytes_to_read == 0) {
+		ret = 0;
+		goto out_unlock;
+	}
 
 	/* copy_to_user() returns the number of bytes that could NOT be copied */
 	not_copied = copy_to_user(user_buf, device_buffer + *offset, bytes_to_read);
@@ -130,7 +151,8 @@ static ssize_t mini_read(struct file *file, char __user *user_buf,
 
 	if (copied == 0) {
 		pr_err("mini_driver: failed to copy data to user space\n");
-		return -EFAULT;
+		ret = -EFAULT;
+		goto out_unlock;
 	}
 
 	if (not_copied > 0)
@@ -144,7 +166,11 @@ static ssize_t mini_read(struct file *file, char __user *user_buf,
 	pr_info("mini_driver: read %zu bytes (offset=%lld)\n",
 		copied, *offset);
 
-	return (ssize_t)copied;
+	ret = (ssize_t)copied;
+
+out_unlock:
+	mutex_unlock(&device_mutex);
+	return ret;
 }
 
 /*
@@ -161,20 +187,31 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 	size_t bytes_to_write;
 	unsigned long not_copied;
 	size_t copied;
-	loff_t start_offset = *offset;
+	loff_t start_offset;
+	ssize_t ret;
 
-	if (start_offset < 0)
-		return -EINVAL;
+	mutex_lock(&device_mutex);
+
+	start_offset = *offset;
+
+	if (start_offset < 0) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
 
 	/* No space left if offset is already at or beyond buffer capacity */
-	if (start_offset >= BUFFER_SIZE)
-		return -ENOSPC;
+	if (start_offset >= BUFFER_SIZE) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
 
 	available = BUFFER_SIZE - (size_t)start_offset;
 	bytes_to_write = min(count, available);
 
-	if (bytes_to_write == 0)
-		return 0;
+	if (bytes_to_write == 0) {
+		ret = 0;
+		goto out_unlock;
+	}
 
 	/* copy_from_user() returns the number of bytes that could NOT be copied */
 	not_copied = copy_from_user(device_buffer + start_offset, user_buf,
@@ -183,7 +220,8 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 
 	if (copied == 0) {
 		pr_err("mini_driver: failed to copy data from user space\n");
-		return -EFAULT;
+		ret = -EFAULT;
+		goto out_unlock;
 	}
 
 	if (not_copied > 0)
@@ -218,27 +256,36 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 	pr_info("mini_driver: wrote %zu bytes (offset=%lld, data_len=%zu)\n",
 		copied, *offset, buffer_data_len);
 
-	return (ssize_t)copied;
+	ret = (ssize_t)copied;
+
+out_unlock:
+	mutex_unlock(&device_mutex);
+	return ret;
 }
 
 /*
  * Called when a user-space process issues an ioctl() command on /dev/mini.
- * Supports clearing the buffer and querying current data size or capacity.
+ * Supports clearing the buffer and querying current data size, capacity, or stats.
  */
 static long mini_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	__u32 val;
+	struct mini_device_stats stats_snapshot;
 
 	switch (cmd) {
 	case MINI_IOCTL_CLEAR:
+		mutex_lock(&device_mutex);
 		memset(device_buffer, 0, BUFFER_SIZE);
 		buffer_data_len = 0;
 		file->f_pos = 0;
+		mutex_unlock(&device_mutex);
 		pr_info("mini_driver: buffer cleared via ioctl\n");
 		return 0;
 
 	case MINI_IOCTL_GET_SIZE:
+		mutex_lock(&device_mutex);
 		val = (__u32)buffer_data_len;
+		mutex_unlock(&device_mutex);
 		if (copy_to_user((__u32 __user *)arg, &val, sizeof(val))) {
 			pr_err("mini_driver: ioctl GET_SIZE copy_to_user failed\n");
 			return -EFAULT;
@@ -256,16 +303,19 @@ static long mini_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 
 	case MINI_IOCTL_GET_STATS:
+		mutex_lock(&device_mutex);
+		stats_snapshot = device_stats;
+		mutex_unlock(&device_mutex);
 		if (copy_to_user((struct mini_device_stats __user *)arg,
-				 &device_stats, sizeof(device_stats))) {
+				 &stats_snapshot, sizeof(stats_snapshot))) {
 			pr_err("mini_driver: ioctl GET_STATS copy_to_user failed\n");
 			return -EFAULT;
 		}
 		pr_info("mini_driver: ioctl GET_STATS (reads=%llu, writes=%llu, bytes_read=%llu, bytes_written=%llu)\n",
-			(unsigned long long)device_stats.total_reads,
-			(unsigned long long)device_stats.total_writes,
-			(unsigned long long)device_stats.bytes_read,
-			(unsigned long long)device_stats.bytes_written);
+			(unsigned long long)stats_snapshot.total_reads,
+			(unsigned long long)stats_snapshot.total_writes,
+			(unsigned long long)stats_snapshot.bytes_read,
+			(unsigned long long)stats_snapshot.bytes_written);
 		return 0;
 
 	default:
@@ -375,5 +425,5 @@ module_exit(mini_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SVD Project Team");
-MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 6 Statistics");
-MODULE_VERSION("0.6");
+MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 7 Mutex Synchronization");
+MODULE_VERSION("0.7");
