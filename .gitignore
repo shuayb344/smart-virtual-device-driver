@@ -11,6 +11,7 @@ modules.order
 
 # Compiled userspace binaries
 test_app
+tests/test_mini
 
 # Editor files
 .vscode/
