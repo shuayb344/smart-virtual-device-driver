@@ -2,27 +2,29 @@
 /*
  * mini_driver.c - Smart Virtual Device Driver (SVD)
  *
- * Phase 3: Basic character device read and write operations.
- * Implements open, release, read, and write using a fixed-size internal
- * kernel buffer and safe user/kernel data transfer helpers.
+ * Phase 4: Buffer Management.
+ * Uses dynamically allocated kernel memory (kzalloc/kfree), supports llseek
+ * with bounds and overflow checking, and safely handles gap writes.
  *
  * CONCURRENCY NOTE:
  * The global device_buffer and buffer_data_len are NOT protected by a mutex
- * or any synchronization primitive in Phase 3. Concurrent read/write access
+ * or any synchronization primitive yet. Concurrent read/write/llseek access
  * from multiple processes or threads is NOT thread-safe and may cause data
  * races. Proper mutex synchronization will be added in Phase 7.
  */
 
-#include <linux/cdev.h>    /* cdev structure and cdev_init/cdev_add/cdev_del */
-#include <linux/device.h>  /* class_create, class_destroy, device_create, device_destroy */
-#include <linux/err.h>     /* IS_ERR() and PTR_ERR() macros */
-#include <linux/fs.h>      /* alloc_chrdev_region, unregister_chrdev_region, file_operations */
-#include <linux/init.h>    /* __init and __exit macros */
-#include <linux/kernel.h>  /* pr_info, pr_warn, pr_err, min() */
-#include <linux/module.h>  /* Core LKM macros (THIS_MODULE, MODULE_*, module_init/exit) */
-#include <linux/string.h>  /* memset() */
-#include <linux/types.h>   /* dev_t, MAJOR(), MINOR(), loff_t, ssize_t */
-#include <linux/uaccess.h> /* copy_to_user() and copy_from_user() */
+#include <linux/cdev.h>     /* cdev structure and cdev_init/cdev_add/cdev_del */
+#include <linux/device.h>   /* class_create, class_destroy, device_create, device_destroy */
+#include <linux/err.h>      /* IS_ERR() and PTR_ERR() macros */
+#include <linux/fs.h>       /* alloc_chrdev_region, unregister_chrdev_region, file_operations */
+#include <linux/init.h>     /* __init and __exit macros */
+#include <linux/kernel.h>   /* pr_info, pr_warn, pr_err, min() */
+#include <linux/module.h>   /* Core LKM macros (THIS_MODULE, MODULE_*, module_init/exit) */
+#include <linux/overflow.h> /* check_add_overflow() */
+#include <linux/slab.h>     /* kzalloc() and kfree() */
+#include <linux/string.h>   /* memset() */
+#include <linux/types.h>    /* dev_t, MAJOR(), MINOR(), loff_t, ssize_t */
+#include <linux/uaccess.h>  /* copy_to_user() and copy_from_user() */
 
 #define DEVICE_NAME "mini"
 #define CLASS_NAME  "mini_class"
@@ -35,10 +37,10 @@ static struct class *mini_class;     /* Device class visible under /sys/class/ *
 static struct device *mini_device;   /* Device object that triggers /dev/mini creation */
 
 /*
- * Simple fixed-size internal device buffer.
- * Unsynchronized in Phase 3 (not thread-safe; mutex planned for Phase 7).
+ * Dynamically allocated internal device buffer.
+ * Unsynchronized in Phase 4 (not thread-safe; mutex planned for Phase 7).
  */
-static char device_buffer[BUFFER_SIZE];
+static char *device_buffer;
 static size_t buffer_data_len;       /* Number of valid bytes currently stored */
 
 /*
@@ -57,6 +59,40 @@ static int mini_release(struct inode *inode, struct file *file)
 {
 	pr_info("mini_driver: device closed\n");
 	return 0;
+}
+
+/*
+ * Called when a user-space process seeks within /dev/mini (lseek).
+ * Supports SEEK_SET, SEEK_CUR, and SEEK_END (relative to buffer_data_len),
+ * checks for integer overflow, and validates positions within [0, BUFFER_SIZE].
+ */
+static loff_t mini_llseek(struct file *file, loff_t offset, int whence)
+{
+	loff_t new_pos;
+
+	switch (whence) {
+	case SEEK_SET:
+		new_pos = offset;
+		break;
+	case SEEK_CUR:
+		if (check_add_overflow(file->f_pos, offset, &new_pos))
+			return -EINVAL;
+		break;
+	case SEEK_END:
+		if (check_add_overflow((loff_t)buffer_data_len, offset, &new_pos))
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (new_pos < 0 || new_pos > BUFFER_SIZE)
+		return -EINVAL;
+
+	file->f_pos = new_pos;
+	pr_info("mini_driver: seeked to offset=%lld\n", new_pos);
+
+	return new_pos;
 }
 
 /*
@@ -109,8 +145,8 @@ static ssize_t mini_read(struct file *file, char __user *user_buf,
 /*
  * Called when a user-space process writes to /dev/mini.
  * Copies up to 'count' bytes from 'user_buf' into device_buffer
- * starting at '*offset', handles partial copies, and updates '*offset'
- * and buffer_data_len consistently. Writing from offset 0 replaces
+ * starting at '*offset', handles partial copies and gap writes, and updates
+ * '*offset' and buffer_data_len consistently. Writing from offset 0 replaces
  * previous buffer contents so stale data is not retained.
  */
 static ssize_t mini_write(struct file *file, const char __user *user_buf,
@@ -149,6 +185,14 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 		pr_warn("mini_driver: partial write (%zu of %zu bytes copied)\n",
 			copied, bytes_to_write);
 
+	/*
+	 * If writing past the current valid data end (e.g., after lseek),
+	 * zero-fill the gap so stale bytes are never exposed.
+	 */
+	if (start_offset > buffer_data_len)
+		memset(device_buffer + buffer_data_len, 0,
+		       (size_t)start_offset - buffer_data_len);
+
 	*offset = start_offset + copied;
 
 	/*
@@ -176,40 +220,49 @@ static const struct file_operations mini_fops = {
 	.owner   = THIS_MODULE,
 	.open    = mini_open,
 	.release = mini_release,
+	.llseek  = mini_llseek,
 	.read    = mini_read,
 	.write   = mini_write,
 };
 
 /*
  * Module initialization function.
- * Registers the character device and creates /dev/mini.
+ * Allocates the device buffer, registers the character device, and creates /dev/mini.
  * Returns 0 on success, or a negative error code on failure.
  */
 static int __init mini_driver_init(void)
 {
 	int ret;
 
-	/* 1. Dynamically allocate a major number and 1 minor number (starting at 0) */
+	/* 1. Dynamically allocate zero-initialized kernel buffer */
+	device_buffer = kzalloc(BUFFER_SIZE, GFP_KERNEL);
+	if (!device_buffer) {
+		pr_err("mini_driver: failed to allocate device buffer\n");
+		return -ENOMEM;
+	}
+	buffer_data_len = 0;
+
+	/* 2. Dynamically allocate a major number and 1 minor number (starting at 0) */
 	ret = alloc_chrdev_region(&dev_num, 0, 1, DEVICE_NAME);
 	if (ret < 0) {
 		pr_err("mini_driver: failed to allocate chrdev region (err=%d)\n", ret);
-		return ret;
+		goto err_free_buffer;
 	}
 	pr_info("mini_driver: allocated device number major=%d, minor=%d\n",
 		MAJOR(dev_num), MINOR(dev_num));
 
-	/* 2. Initialize the cdev structure and bind it to file_operations */
+	/* 3. Initialize the cdev structure and bind it to file_operations */
 	cdev_init(&mini_cdev, &mini_fops);
 	mini_cdev.owner = THIS_MODULE;
 
-	/* 3. Register the character device with the kernel */
+	/* 4. Register the character device with the kernel */
 	ret = cdev_add(&mini_cdev, dev_num, 1);
 	if (ret < 0) {
 		pr_err("mini_driver: failed to add cdev (err=%d)\n", ret);
 		goto err_unregister_chrdev;
 	}
 
-	/* 4. Create a device class under /sys/class/mini_class (Linux 6.4+ 1-arg API) */
+	/* 5. Create a device class under /sys/class/mini_class (Linux 6.4+ 1-arg API) */
 	mini_class = class_create(CLASS_NAME);
 	if (IS_ERR(mini_class)) {
 		ret = PTR_ERR(mini_class);
@@ -217,7 +270,7 @@ static int __init mini_driver_init(void)
 		goto err_cdev_del;
 	}
 
-	/* 5. Create the device node /dev/mini */
+	/* 6. Create the device node /dev/mini */
 	mini_device = device_create(mini_class, NULL, dev_num, NULL, DEVICE_NAME);
 	if (IS_ERR(mini_device)) {
 		ret = PTR_ERR(mini_device);
@@ -236,6 +289,8 @@ err_cdev_del:
 	cdev_del(&mini_cdev);
 err_unregister_chrdev:
 	unregister_chrdev_region(dev_num, 1);
+err_free_buffer:
+	kfree(device_buffer);
 	return ret;
 }
 
@@ -249,6 +304,7 @@ static void __exit mini_driver_exit(void)
 	class_destroy(mini_class);
 	cdev_del(&mini_cdev);
 	unregister_chrdev_region(dev_num, 1);
+	kfree(device_buffer);
 
 	pr_info("mini_driver: unregistered /dev/%s and unloaded driver\n", DEVICE_NAME);
 }
@@ -258,5 +314,5 @@ module_exit(mini_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SVD Project Team");
-MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 3 Read/Write");
-MODULE_VERSION("0.3");
+MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 4 Buffer Management");
+MODULE_VERSION("0.4");
