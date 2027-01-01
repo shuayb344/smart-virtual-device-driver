@@ -26,6 +26,8 @@
 #include <linux/types.h>    /* dev_t, MAJOR(), MINOR(), loff_t, ssize_t */
 #include <linux/uaccess.h>  /* copy_to_user() and copy_from_user() */
 
+#include "../include/mini_ioctl.h"
+
 #define DEVICE_NAME "mini"
 #define CLASS_NAME  "mini_class"
 #define BUFFER_SIZE 1024
@@ -214,15 +216,55 @@ static ssize_t mini_write(struct file *file, const char __user *user_buf,
 }
 
 /*
+ * Called when a user-space process issues an ioctl() command on /dev/mini.
+ * Supports clearing the buffer and querying current data size or capacity.
+ */
+static long mini_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	__u32 val;
+
+	switch (cmd) {
+	case MINI_IOCTL_CLEAR:
+		memset(device_buffer, 0, BUFFER_SIZE);
+		buffer_data_len = 0;
+		file->f_pos = 0;
+		pr_info("mini_driver: buffer cleared via ioctl\n");
+		return 0;
+
+	case MINI_IOCTL_GET_SIZE:
+		val = (__u32)buffer_data_len;
+		if (copy_to_user((__u32 __user *)arg, &val, sizeof(val))) {
+			pr_err("mini_driver: ioctl GET_SIZE copy_to_user failed\n");
+			return -EFAULT;
+		}
+		pr_info("mini_driver: ioctl GET_SIZE=%u\n", val);
+		return 0;
+
+	case MINI_IOCTL_GET_CAPACITY:
+		val = (__u32)BUFFER_SIZE;
+		if (copy_to_user((__u32 __user *)arg, &val, sizeof(val))) {
+			pr_err("mini_driver: ioctl GET_CAPACITY copy_to_user failed\n");
+			return -EFAULT;
+		}
+		pr_info("mini_driver: ioctl GET_CAPACITY=%u\n", val);
+		return 0;
+
+	default:
+		return -ENOTTY;
+	}
+}
+
+/*
  * File operations structure connecting VFS system calls to driver functions.
  */
 static const struct file_operations mini_fops = {
-	.owner   = THIS_MODULE,
-	.open    = mini_open,
-	.release = mini_release,
-	.llseek  = mini_llseek,
-	.read    = mini_read,
-	.write   = mini_write,
+	.owner          = THIS_MODULE,
+	.open           = mini_open,
+	.release        = mini_release,
+	.llseek         = mini_llseek,
+	.read           = mini_read,
+	.write          = mini_write,
+	.unlocked_ioctl = mini_ioctl,
 };
 
 /*
@@ -314,5 +356,5 @@ module_exit(mini_driver_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SVD Project Team");
-MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 4 Buffer Management");
-MODULE_VERSION("0.4");
+MODULE_DESCRIPTION("Smart Virtual Device Driver (SVD) - Phase 5 IOCTL");
+MODULE_VERSION("0.5");
